@@ -1,0 +1,30 @@
+# Android cross-compilation yapılandırması.
+# NDK clang sarıcılarını linker olarak kullanır — host gcc gerektirmez.
+# minSdk = 24 (Android 7.0 Nougat)
+
+[target.aarch64-linux-android]
+linker = "aarch64-linux-android24-clang.cmd"
+ar = "llvm-ar.exe"
+
+[target.armv7-linux-androideabi]
+linker = "armv7a-linux-androideabi24-clang.cmd"
+ar = "llvm-ar.exe"
+
+[target.x86_64-linux-android]
+linker = "x86_64-linux-android24-clang.cmd"
+ar = "llvm-ar.exe"
+
+[target.i686-linux-android]
+linker = "i686-linux-android24-clang.cmd"
+ar = "llvm-ar.exe"
+
+[env]
+# cc-rs target derleyicilerini NDK clang olarak ayarla
+CC_aarch64-linux-android      = { value = "aarch64-linux-android24-clang.cmd",      force = true }
+CXX_aarch64-linux-android     = { value = "aarch64-linux-android24-clang++.cmd",    force = true }
+CC_armv7-linux-androideabi    = { value = "armv7a-linux-androideabi24-clang.cmd",   force = true }
+CXX_armv7-linux-androideabi   = { value = "armv7a-linux-androideabi24-clang++.cmd", force = true }
+CC_x86_64-linux-android       = { value = "x86_64-linux-android24-clang.cmd",       force = true }
+CXX_x86_64-linux-android      = { value = "x86_64-linux-android24-clang++.cmd",     force = true }
+CC_i686-linux-android         = { value = "i686-linux-android24-clang.cmd",         force = true }
+CXX_i686-linux-android        = { value = "i686-linux-android24-clang++.cmd",       force = true }

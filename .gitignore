@@ -1,0 +1,51 @@
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# Rust
+rust/target/
+**/*.rs.bk
+Cargo.lock
+
+# Flutter / Dart
+flutter/.dart_tool/
+flutter/.flutter-plugins
+flutter/.flutter-plugins-dependencies
+flutter/.packages
+flutter/build/
+flutter/.pub-cache/
+flutter/.pub/
+flutter/pubspec.lock
+
+# Android
+flutter/android/.gradle/
+flutter/android/local.properties
+flutter/android/**/build/
+flutter/android/app/src/main/jniLibs/
+
+# Vendor: NDK ile derlenmiş libtoxcore + libsodium statik kütüphaneleri
+# (build script ile yeniden üretilebilir; release artifact olarak yüklenir)
+rust/vendor/
+btox-build/
+
+# Üst düzey klonlanmış kaynaklar (submodule değil; build script bunları klonlar)
+c-toxcore/
+libsodium/
+libsodium-stable/
+sodium-android/
+
+# Tox profilleri (gizli özel anahtarlar içerir!)
+*.tox
+
+# Build / debug artefaktları
+*.log
+*.tmp
+s.png
+screenshot*.png
+app-debug.apk
+flutter/cargo_ndk*.log
+
+# OS
+.DS_Store
+Thumbs.db

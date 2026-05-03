@@ -1,0 +1,36 @@
+name: btox
+description: BTOX — qTox uyumlu hafif Tox istemcisi (Android)
+publish_to: "none"
+version: 0.1.0+1
+
+environment:
+  sdk: ">=3.3.0 <4.0.0"
+  flutter: ">=3.19.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_rust_bridge: ^2.0.0
+  cupertino_icons: ^1.0.6
+
+  # Dosya seçici (10GB+ büyük dosyalar)
+  file_picker: ^8.0.0
+
+  # Durum yönetimi
+  provider: ^6.1.2
+
+  # QR kod (Tox ID paylaşımı)
+  qr_flutter: ^4.1.0
+
+  # Kalıcı depolama
+  path_provider: ^2.1.3
+  shared_preferences: ^2.2.3
+
+  # Ağ değişimi (WiFi <-> Ethernet <-> Mobil) takibi
+  connectivity_plus: ^6.0.0
+
+dev_dependencies:
+  flutter_lints: ^3.0.0
+
+flutter:
+  uses-material-design: true
