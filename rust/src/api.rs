@@ -25,6 +25,16 @@ pub struct ToxIdInfo {
     pub nospam: String,
 }
 
+/// Arka plan bildirim kaydı; Dart `drain_notifications()` ile çeker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotifyItem {
+    /// 0 = mesaj, 1 = dosya teklifi, 2 = arkadaşlık isteği
+    pub kind: i32,
+    pub friend_id: u32,
+    pub title: String,
+    pub body: String,
+}
+
 /// Çekirdeği başlat.
 /// `data_dir`: Profil .tox dosyalarının saklanacağı dizin (Flutter tarafından
 /// `getApplicationDocumentsDirectory()` ile sağlanır).
@@ -47,6 +57,17 @@ pub fn init_core(data_dir: String) -> Result<String> {
     Ok("BTOX core ready".to_string())
 }
 
+/// Halka açık indirme klasörünü ayarla. Ayarlanmazsa profile_dir/downloads kullanılır.
+/// Android tarafında Dart `/storage/emulated/0/Download/btox` gibi bir yol verir.
+pub fn set_downloads_dir(path: String) -> Result<()> {
+    let mut c = core().lock().unwrap();
+    let p = PathBuf::from(&path);
+    let _ = std::fs::create_dir_all(&p);
+    log::info!("İndirme klasörü ayarlandı: {}", p.display());
+    c.downloads_dir = Some(p);
+    Ok(())
+}
+
 /// Yeni bir Tox kimliği üret veya mevcut profili yükle.
 pub fn create_or_load_identity(profile_name: String) -> Result<ToxIdInfo> {
     let mut c = core().lock().unwrap();
@@ -65,11 +86,15 @@ pub fn create_or_load_identity(profile_name: String) -> Result<ToxIdInfo> {
             .collect::<String>()
     };
     let profile_path = dir.join(format!("{safe_name}.tox"));
+    let is_new_profile = !profile_path.exists();
 
     let tox = ToxCore::new(profile_path.clone()).map_err(anyhow::Error::msg)?;
-    let _ = tox.set_name(&safe_name);
-    let _ = tox.set_status_message("BTOX mobile");
-    let _ = tox.save();
+    // İlk kurulumda adı boş bırak — UI ilk girişte kullanıcıdan ister.
+    // Mevcut profilde savedata içindeki kayıtlı adı bozma.
+    if is_new_profile {
+        let _ = tox.set_status_message("BTOX mobile");
+        let _ = tox.save();
+    }
 
     let addr = tox.self_address_hex();
     let nospam = if addr.len() >= 32 * 2 + 4 * 2 {
@@ -119,6 +144,24 @@ pub fn force_rebootstrap() -> Result<()> {
     Ok(())
 }
 
+/// Toxcore'da kayıtlı kendi görünen adımız. Boş ise UI ilk-giriş diyaloğu
+/// göstermelidir.
+pub fn get_self_name() -> Result<String> {
+    let c = core().lock().unwrap();
+    Ok(c.tox.as_ref().map(|t| t.self_name()).unwrap_or_default())
+}
+
+/// Kullanıcının ilk girişte (veya ayarlardan) belirlediği görünen adı kaydet.
+/// Profili diske flush eder, böylece yeniden başlatmada korunur.
+pub fn set_self_name(name: String) -> Result<()> {
+    let c = core().lock().unwrap();
+    if let Some(tox) = &c.tox {
+        tox.set_name(name.trim()).map_err(anyhow::Error::msg)?;
+        let _ = tox.save();
+    }
+    Ok(())
+}
+
 // ============================================================================
 //  Arkadaşlar
 // ============================================================================
@@ -151,11 +194,26 @@ pub fn list_friends() -> Result<Vec<Friend>> {
         for id in ids {
             let pk = tox.friend_public_key_hex(id).unwrap_or_default();
             let connected = tox.friend_connected(id);
-            let cached = c.friends.get(id);
+            // Adı şu sırayla aramaya çalış:
+            // 1) son oturumda gelen FriendName olayından doldurulmuş cache
+            // 2) toxcore savedata'sındaki kalıcı isim (yeniden başlatma sonrası)
+            // Hiçbiri yoksa boş string döner; UI fallback ile (ör. "?") gösterir.
+            let cached_name = c
+                .friends
+                .get(id)
+                .as_ref()
+                .map(|f| f.name.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_default();
+            let name = if cached_name.is_empty() {
+                tox.friend_name(id)
+            } else {
+                cached_name
+            };
             out.push(Friend {
                 id,
                 tox_id: pk,
-                name: cached.as_ref().map(|f| f.name.clone()).unwrap_or_default(),
+                name,
                 status: if connected { "online".into() } else { "offline".into() },
             });
         }
@@ -204,6 +262,13 @@ pub fn poll_tox_events() -> Result<u32> {
     Ok(n)
 }
 
+/// Arka plana düşmüş UI tarafının bildirim olarak göstereceği olayları çeker.
+/// Her çağrı buffer'ı boşaltır.
+pub fn drain_notifications() -> Result<Vec<NotifyItem>> {
+    let mut c = core().lock().unwrap();
+    Ok(std::mem::take(&mut c.pending_notifications))
+}
+
 // ============================================================================
 //  Push-to-talk ses (yerel buffer; toxav sonraki aşama)
 // ============================================================================
@@ -244,8 +309,33 @@ pub fn start_file_send(
     chunk_size: Option<u32>,
 ) -> Result<FileTransferInfo> {
     let mut c = core().lock().unwrap();
-    c.files
-        .start_send(friend_id, &file_path, chunk_size.unwrap_or(1024 * 1024))
+    // Split-borrow: c.tox (immutable) ve c.files (mutable) ayrı alanlar.
+    let core_ref: &mut crate::BtoxCore = &mut *c;
+    let tox = core_ref
+        .tox
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("Tox başlatılmadı"))?;
+    let info = core_ref.files.start_send(
+        tox,
+        friend_id,
+        &file_path,
+        chunk_size.unwrap_or(1024 * 1024),
+    )?;
+    // Sohbete bir gönderildi etiketi düş — kullanıcı chat içinde de görsün.
+    let label = format!("📎 {} ({})", info.file_name, human_size(info.total_size));
+    let _ = c.messages.send_text(friend_id, &label);
+    Ok(info)
+}
+
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = bytes as f64;
+    let mut u = 0usize;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    format!("{:.2} {}", v, UNITS[u])
 }
 
 pub fn pause_transfer(transfer_id: u64) -> Result<()> {
@@ -277,10 +367,12 @@ fn drain_tox_events(c: &mut crate::BtoxCore) -> u32 {
         Some(t) => t.drain_events(),
         None => return 0,
     };
-    let mut n: u32 = 0;
+    // UI-anlamlı olaylar (mesaj, arkadaş, dosya teklifi/EOF) sayısı.
+    // Dosya chunk istek/cevapları çok yüksek frekansla gelir; UI tick'ini
+    // tetiklemiyoruz, aksi halde Flutter ana thread'i tıkanır (ANR).
+    let mut ui_n: u32 = 0;
     let mut needs_save = false;
     for ev in events {
-        n += 1;
         match ev {
             ToxEvent::FriendAdded {
                 friend_id,
@@ -289,10 +381,12 @@ fn drain_tox_events(c: &mut crate::BtoxCore) -> u32 {
                 c.friends
                     .upsert(friend_id, public_key_hex, String::new(), "offline".into());
                 needs_save = true;
+                ui_n += 1;
             }
             ToxEvent::FriendName { friend_id, name } => {
                 c.friends.set_name(friend_id, name);
                 needs_save = true;
+                ui_n += 1;
             }
             ToxEvent::FriendConnectionStatus {
                 friend_id,
@@ -302,16 +396,110 @@ fn drain_tox_events(c: &mut crate::BtoxCore) -> u32 {
                     friend_id,
                     if connected { "online" } else { "offline" }.into(),
                 );
+                ui_n += 1;
             }
             ToxEvent::FriendMessage { friend_id, message } => {
                 let _ = c.messages.record_incoming(friend_id, &message);
+                let title = c
+                    .friends
+                    .get(friend_id)
+                    .map(|f| f.name.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("Arkadaş #{friend_id}"));
+                c.pending_notifications.push(NotifyItem {
+                    kind: 0,
+                    friend_id,
+                    title,
+                    body: message,
+                });
+                ui_n += 1;
             }
             ToxEvent::FriendRequest { .. } | ToxEvent::SelfConnectionStatus(_) => {}
-            // Dosya transferi olayları şimdilik sadece loglanır; gelecekte
-            // FileTransferManager'a yönlendirilecek.
-            ToxEvent::FileRecvOffer { .. }
-            | ToxEvent::FileRecvChunk { .. }
-            | ToxEvent::FileChunkRequest { .. } => {}
+
+            // ----------------------------------------------------------------
+            //  Dosya transferi olayları
+            // ----------------------------------------------------------------
+            ToxEvent::FileRecvOffer {
+                friend_id,
+                file_number,
+                kind: _,
+                file_size,
+                filename,
+            } => {
+                // İndirme dizini: önce kullanıcı ayarlamışsa onu kullan,
+                // yoksa profile_dir/downloads (uygulama özel alanı).
+                let dl_dir = c
+                    .downloads_dir
+                    .clone()
+                    .or_else(|| c.profile_dir.clone().map(|p| p.join("downloads")))
+                    .unwrap_or_else(|| std::env::temp_dir().join("btox").join("downloads"));
+                // accept_offer artık tox handle'ına da ihtiyaç duyuyor (dosyayı ToxCore'a register etmek için).
+                let core_ref: &mut crate::BtoxCore = &mut *c;
+                let info = if let Some(tox) = core_ref.tox.as_ref() {
+                    core_ref
+                        .files
+                        .accept_offer(tox, friend_id, file_number, file_size, &filename, &dl_dir)
+                } else {
+                    Err(anyhow::anyhow!("Tox başlatılmadı"))
+                };
+                // Toxcore'a kabul (RESUME) gönder
+                if let Some(tox) = c.tox.as_ref() {
+                    let _ = tox.file_control(
+                        friend_id,
+                        file_number,
+                        crate::tox_sys::TOX_FILE_CONTROL::RESUME,
+                    );
+                }
+                if let Ok(i) = info {
+                    let label = format!("📎 {} ({}) — alınıyor", i.file_name, human_size(i.total_size));
+                    c.messages.record_incoming(friend_id, &label);
+                    let title = c
+                        .friends
+                        .get(friend_id)
+                        .map(|f| f.name.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("Arkadaş #{friend_id}"));
+                    c.pending_notifications.push(NotifyItem {
+                        kind: 1,
+                        friend_id,
+                        title,
+                        body: format!("📎 {} ({})", i.file_name, human_size(i.total_size)),
+                    });
+                }
+                ui_n += 1;
+            }
+            ToxEvent::FileRecvChunk {
+                friend_id,
+                file_number,
+                position,
+                data: _,
+            } => {
+                // Yazma işlemi callback içinde yapıldı; bu olay sadece progress sinyali.
+                // `position` alanı, alınan toplam bayt sayısını içerir.
+                c.files.set_progress(friend_id, file_number, position);
+                // EOF olayını da burada finalize edebiliriz (callback dosyayı zaten kapattı).
+                if position == 0 {
+                    // ilk progress event
+                } else if c.files.is_complete(friend_id, file_number) {
+                    c.files.finalize(friend_id, file_number, true);
+                }
+                ui_n += 1;
+            }
+            ToxEvent::FileChunkRequest {
+                friend_id,
+                file_number,
+                position,
+                length,
+            } => {
+                if length == 0 {
+                    // EOF
+                    c.files.finalize(friend_id, file_number, true);
+                } else {
+                    // Progress sinyali — `position` alanı bayt cinsinden ilerlemeyi tutuyor.
+                    c.files.set_progress(friend_id, file_number, position);
+                }
+                ui_n += 1;
+            }
         }
     }
     // Profili sadece anlamlı bir değişiklik olduğunda kaydet (UI thread'i bloklamaz).
@@ -320,5 +508,5 @@ fn drain_tox_events(c: &mut crate::BtoxCore) -> u32 {
             let _ = tox.save();
         }
     }
-    n
+    ui_n
 }

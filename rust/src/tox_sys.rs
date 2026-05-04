@@ -240,6 +240,8 @@ extern "C" {
         length: usize,
         error: *mut TOX_ERR_SET_INFO,
     ) -> bool;
+    pub fn tox_self_get_name_size(tox: *const Tox) -> usize;
+    pub fn tox_self_get_name(tox: *const Tox, name: *mut u8);
     pub fn tox_self_set_status_message(
         tox: *mut Tox,
         message: *const u8,
@@ -298,6 +300,17 @@ extern "C" {
         friend_number: u32,
         error: *mut c_int,
     ) -> c_int;
+    pub fn tox_friend_get_name_size(
+        tox: *const Tox,
+        friend_number: u32,
+        error: *mut c_int,
+    ) -> usize;
+    pub fn tox_friend_get_name(
+        tox: *const Tox,
+        friend_number: u32,
+        name: *mut u8,
+        error: *mut c_int,
+    ) -> bool;
     pub fn tox_self_get_friend_list_size(tox: *const Tox) -> usize;
     pub fn tox_self_get_friend_list(tox: *const Tox, friend_list: *mut u32);
 

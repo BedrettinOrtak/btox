@@ -95,6 +95,11 @@ class _BtoxApi {
     return rust.initCore(dataDir: dataDir);
   }
 
+  Future<void> setDownloadsDir({required String path}) async {
+    await _ensure();
+    return rust.setDownloadsDir(path: path);
+  }
+
   Future<int> getConnectionStatus() async {
     await _ensure();
     return rust.getConnectionStatus();
@@ -151,6 +156,18 @@ class _BtoxApi {
     return rust.forceRebootstrap();
   }
 
+  /// Toxcore'da kayıtlı kendi görünen adımız. Boş ise ilk-giriş diyaloğu açılır.
+  Future<String> getSelfName() async {
+    await _ensure();
+    return rust.getSelfName();
+  }
+
+  /// Görünen adı kaydet (kullanıcı ilk girişte ya da ayarlardan değiştirir).
+  Future<void> setSelfName({required String name}) async {
+    await _ensure();
+    return rust.setSelfName(name: name);
+  }
+
   Future<int> startPttSession({required int friendId}) async {
     await _ensure();
     return rust.startPttSession(friendId: friendId);
@@ -200,6 +217,33 @@ class _BtoxApi {
     final list = await rust.listTransfers();
     return list.map(FileTransferInfo._from).toList(growable: false);
   }
+
+  /// Arka planda biriken bildirim olaylarını çeker (mesaj, dosya teklifi).
+  Future<List<NotifyItem>> drainNotifications() async {
+    await _ensure();
+    final list = await rust.drainNotifications();
+    return list
+        .map((n) => NotifyItem(
+              kind: n.kind,
+              friendId: n.friendId,
+              title: n.title,
+              body: n.body,
+            ))
+        .toList(growable: false);
+  }
+}
+
+class NotifyItem {
+  final int kind; // 0 = mesaj, 1 = dosya, 2 = arkadaşlık isteği
+  final int friendId;
+  final String title;
+  final String body;
+  const NotifyItem({
+    required this.kind,
+    required this.friendId,
+    required this.title,
+    required this.body,
+  });
 }
 
 final _BtoxApi btox = _BtoxApi();

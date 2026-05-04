@@ -10,8 +10,10 @@
 
 #![allow(dead_code)]
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::raw::c_void;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -108,6 +110,25 @@ struct SharedState {
     events: VecDeque<ToxEvent>,
     /// Yeni eklenen friend'ler için tox_iterate sonrası işlem listesi
     pending_accept: VecDeque<[u8; TOX_PUBLIC_KEY_SIZE]>,
+    /// Giden dosya transferleri: (friend_id, file_number) → açık dosya kolu + toplam boy.
+    /// `cb_file_chunk_request` callback'i bu kola erişir, chunk'ı diskten okur ve
+    /// doğrudan `tox_file_send_chunk` ile gönderir; böylece transfer iterate
+    /// hızında akar, Dart polling'i beklemez.
+    outgoing_files: HashMap<(u32, u32), OutgoingTransfer>,
+    /// Gelen dosya transferleri: aynı şekilde callback içinden yazılır.
+    incoming_files: HashMap<(u32, u32), IncomingTransfer>,
+}
+
+struct OutgoingTransfer {
+    file: File,
+    total_size: u64,
+    bytes_sent: u64,
+}
+
+struct IncomingTransfer {
+    file: File,
+    total_size: u64,
+    bytes_received: u64,
 }
 
 impl SharedState {
@@ -174,6 +195,8 @@ impl ToxCore {
             let state = Arc::new(Mutex::new(SharedState {
                 events: VecDeque::new(),
                 pending_accept: VecDeque::new(),
+                outgoing_files: HashMap::new(),
+                incoming_files: HashMap::new(),
             }));
 
             // Callback'leri kur
@@ -256,6 +279,20 @@ impl ToxCore {
         }
     }
 
+    /// Toxcore'da kayıtlı kendi adımız (UTF-8). Boş olabilir.
+    pub fn self_name(&self) -> String {
+        unsafe {
+            let h = self.handle.lock().unwrap();
+            let len = tox_self_get_name_size(h.0);
+            if len == 0 {
+                return String::new();
+            }
+            let mut buf = vec![0u8; len];
+            tox_self_get_name(h.0, buf.as_mut_ptr());
+            String::from_utf8_lossy(&buf).to_string()
+        }
+    }
+
     pub fn set_status_message(&self, msg: &str) -> Result<(), String> {
         unsafe {
             let h = self.handle.lock().unwrap();
@@ -286,15 +323,18 @@ impl ToxCore {
             message
         };
         unsafe {
-            let h = self.handle.lock().unwrap();
             let mut e = TOX_ERR_FRIEND_ADD::OK;
-            let id = tox_friend_add(
-                h.0,
-                addr.as_ptr(),
-                msg.as_bytes().as_ptr(),
-                msg.len(),
-                &mut e,
-            );
+            let id = {
+                let h = self.handle.lock().unwrap();
+                tox_friend_add(
+                    h.0,
+                    addr.as_ptr(),
+                    msg.as_bytes().as_ptr(),
+                    msg.len(),
+                    &mut e,
+                )
+                // h burada drop olur — save() aynı Mutex'i alabilsin diye.
+            };
             if e == TOX_ERR_FRIEND_ADD::OK {
                 let _ = self.save();
                 Ok(id)
@@ -355,6 +395,26 @@ impl ToxCore {
             let h = self.handle.lock().unwrap();
             let mut err: std::os::raw::c_int = 0;
             tox_friend_get_connection_status(h.0, friend_id, &mut err) != 0
+        }
+    }
+
+    /// Toxcore'da kayıtlı arkadaş adı (savedata'dan okunur, yeniden başlatmada
+    /// kalıcı). Boş döndürürse arkadaş henüz hiç bağlanıp ad göndermemiştir.
+    pub fn friend_name(&self, friend_id: u32) -> String {
+        unsafe {
+            let h = self.handle.lock().unwrap();
+            let mut err: std::os::raw::c_int = 0;
+            let len = tox_friend_get_name_size(h.0, friend_id, &mut err);
+            if len == 0 {
+                return String::new();
+            }
+            let mut buf = vec![0u8; len];
+            let mut err2: std::os::raw::c_int = 0;
+            if tox_friend_get_name(h.0, friend_id, buf.as_mut_ptr(), &mut err2) {
+                String::from_utf8_lossy(&buf).to_string()
+            } else {
+                String::new()
+            }
         }
     }
 
@@ -421,6 +481,39 @@ impl ToxCore {
             } else {
                 Err(format!("file_send: {:?}", e))
             }
+        }
+    }
+
+    /// Giden bir dosya transferi için açık dosya kolunu kaydet. Callback bu kolu kullanarak
+    /// chunk'ları diskten okur ve doğrudan toxcore'a yollar.
+    pub fn register_outgoing_file(
+        &self,
+        friend_id: u32,
+        file_number: u32,
+        file: File,
+        total_size: u64,
+    ) {
+        if let Ok(mut s) = self.state.lock() {
+            s.outgoing_files.insert(
+                (friend_id, file_number),
+                OutgoingTransfer { file, total_size, bytes_sent: 0 },
+            );
+        }
+    }
+
+    /// Gelen bir dosya transferi için yazılacak dosyayı kaydet.
+    pub fn register_incoming_file(
+        &self,
+        friend_id: u32,
+        file_number: u32,
+        file: File,
+        total_size: u64,
+    ) {
+        if let Ok(mut s) = self.state.lock() {
+            s.incoming_files.insert(
+                (friend_id, file_number),
+                IncomingTransfer { file, total_size, bytes_received: 0 },
+            );
         }
     }
 
@@ -753,25 +846,53 @@ unsafe extern "C" fn cb_file_recv_chunk(
     length: usize,
     user_data: *mut c_void,
 ) {
-    let bytes = if !data.is_null() && length > 0 {
-        std::slice::from_raw_parts(data, length).to_vec()
-    } else {
-        Vec::new()
-    };
     if let Some(state) = user_data_state(user_data) {
         if let Ok(mut s) = state.lock() {
-            s.push(ToxEvent::FileRecvChunk {
-                friend_id: friend_number,
-                file_number,
-                position,
-                data: bytes,
-            });
+            let key = (friend_number, file_number);
+            // Boş chunk → EOF: dosyayı kapat ve UI'ya bildir.
+            if length == 0 {
+                if let Some(mut t) = s.incoming_files.remove(&key) {
+                    let _ = t.file.flush();
+                    drop(t);
+                }
+                s.push(ToxEvent::FileRecvChunk {
+                    friend_id: friend_number,
+                    file_number,
+                    position,
+                    data: Vec::new(),
+                });
+                return;
+            }
+            // Diske yaz
+            if let Some(t) = s.incoming_files.get_mut(&key) {
+                if !data.is_null() {
+                    let slice = std::slice::from_raw_parts(data, length);
+                    if t.file.seek(SeekFrom::Start(position)).is_ok() {
+                        let _ = t.file.write_all(slice);
+                        t.bytes_received = t.bytes_received.saturating_add(length as u64);
+                    }
+                }
+                // UI'ya periyodik ilerleme bildirimi: her ~256KB'da bir, veya tamamlandığında
+                let total = t.total_size;
+                let received = t.bytes_received;
+                let should_notify = received >= total
+                    || (received % (256 * 1024) < length as u64);
+                if should_notify {
+                    s.push(ToxEvent::FileRecvChunk {
+                        friend_id: friend_number,
+                        file_number,
+                        position: received,
+                        // payload yok, sadece progress sinyali
+                        data: Vec::new(),
+                    });
+                }
+            }
         }
     }
 }
 
 unsafe extern "C" fn cb_file_chunk_request(
-    _tox: *mut Tox,
+    tox: *mut Tox,
     friend_number: u32,
     file_number: u32,
     position: u64,
@@ -780,12 +901,53 @@ unsafe extern "C" fn cb_file_chunk_request(
 ) {
     if let Some(state) = user_data_state(user_data) {
         if let Ok(mut s) = state.lock() {
-            s.push(ToxEvent::FileChunkRequest {
-                friend_id: friend_number,
-                file_number,
-                position,
-                length,
-            });
+            let key = (friend_number, file_number);
+            // length=0 → EOF: gönderim tamam, dosyayı kapat ve UI'ya bildir.
+            if length == 0 {
+                s.outgoing_files.remove(&key);
+                s.push(ToxEvent::FileChunkRequest {
+                    friend_id: friend_number,
+                    file_number,
+                    position,
+                    length: 0,
+                });
+                return;
+            }
+            // Diskten oku ve doğrudan gönder
+            if let Some(t) = s.outgoing_files.get_mut(&key) {
+                let mut buf = vec![0u8; length];
+                let n = if t.file.seek(SeekFrom::Start(position)).is_ok() {
+                    t.file.read(&mut buf).unwrap_or(0)
+                } else {
+                    0
+                };
+                buf.truncate(n);
+                let mut e = TOX_ERR_FILE_SEND_CHUNK::OK;
+                let ok = tox_file_send_chunk(
+                    tox,
+                    friend_number,
+                    file_number,
+                    position,
+                    buf.as_ptr(),
+                    buf.len(),
+                    &mut e,
+                );
+                if ok && e == TOX_ERR_FILE_SEND_CHUNK::OK {
+                    t.bytes_sent = t.bytes_sent.saturating_add(n as u64);
+                    let total = t.total_size;
+                    let sent = t.bytes_sent;
+                    let should_notify = sent >= total || (sent % (256 * 1024) < n as u64);
+                    if should_notify {
+                        s.push(ToxEvent::FileChunkRequest {
+                            friend_id: friend_number,
+                            file_number,
+                            position: sent,
+                            length: 1, // progress signal
+                        });
+                    }
+                }
+                // hata durumunda: toxcore tekrar isteyecek, sessizce devam.
+            }
         }
     }
 }

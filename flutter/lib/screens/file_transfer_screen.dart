@@ -4,6 +4,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
 import '../bridge_generated.dart';
+import '../main.dart' show toxPollTick;
 
 /// Chunk tabanlı (10 GB+) dosya gönderim ekranı.
 class FileTransferScreen extends StatefulWidget {
@@ -23,6 +24,13 @@ class _FileTransferScreenState extends State<FileTransferScreen> {
   void initState() {
     super.initState();
     _refresh();
+    toxPollTick.addListener(_refresh);
+  }
+
+  @override
+  void dispose() {
+    toxPollTick.removeListener(_refresh);
+    super.dispose();
   }
 
   Future<void> _refresh() async {

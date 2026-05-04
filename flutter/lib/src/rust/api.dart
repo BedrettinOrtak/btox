@@ -6,14 +6,19 @@
 import 'frb_generated.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `drain_tox_events`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`
+// These functions are ignored because they are not marked as `pub`: `drain_tox_events`, `human_size`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
 /// Çekirdeği başlat.
 /// `data_dir`: Profil .tox dosyalarının saklanacağı dizin (Flutter tarafından
 /// `getApplicationDocumentsDirectory()` ile sağlanır).
 Future<String> initCore({required String dataDir}) =>
     RustLib.instance.api.crateApiInitCore(dataDir: dataDir);
+
+/// Halka açık indirme klasörünü ayarla. Ayarlanmazsa profile_dir/downloads kullanılır.
+/// Android tarafında Dart `/storage/emulated/0/Download/btox` gibi bir yol verir.
+Future<void> setDownloadsDir({required String path}) =>
+    RustLib.instance.api.crateApiSetDownloadsDir(path: path);
 
 /// Yeni bir Tox kimliği üret veya mevcut profili yükle.
 Future<ToxIdInfo> createOrLoadIdentity({required String profileName}) =>
@@ -30,6 +35,15 @@ Future<int> getConnectionStatus() =>
 /// zorla yenile. Flutter tarafı `connectivity_plus` ile dinleyip çağırabilir.
 Future<void> forceRebootstrap() =>
     RustLib.instance.api.crateApiForceRebootstrap();
+
+/// Toxcore'da kayıtlı kendi görünen adımız. Boş ise UI ilk-giriş diyaloğu
+/// göstermelidir.
+Future<String> getSelfName() => RustLib.instance.api.crateApiGetSelfName();
+
+/// Kullanıcının ilk girişte (veya ayarlardan) belirlediği görünen adı kaydet.
+/// Profili diske flush eder, böylece yeniden başlatmada korunur.
+Future<void> setSelfName({required String name}) =>
+    RustLib.instance.api.crateApiSetSelfName(name: name);
 
 Future<int> sendFriendRequest(
         {required String toxId, required String message}) =>
@@ -53,6 +67,11 @@ Future<List<ChatMessage>> getChatHistory({required int friendId}) =>
 /// Toxcore olaylarını cache'e göçürür ve bir İşlem yapıldıysa profili kaydeder.
 /// Dönüş değeri: tetiklenen olay sayısı (UI yenileme için işaret).
 Future<int> pollToxEvents() => RustLib.instance.api.crateApiPollToxEvents();
+
+/// Arka plana düşmüş UI tarafının bildirim olarak göstereceği olayları çeker.
+/// Her çağrı buffer'ı boşaltır.
+Future<List<NotifyItem>> drainNotifications() =>
+    RustLib.instance.api.crateApiDrainNotifications();
 
 Future<void> sendVoiceChunk(
         {required int friendId, required List<int> pcmData}) =>
@@ -182,6 +201,36 @@ class Friend {
           toxId == other.toxId &&
           name == other.name &&
           status == other.status;
+}
+
+/// Arka plan bildirim kaydı; Dart `drain_notifications()` ile çeker.
+class NotifyItem {
+  /// 0 = mesaj, 1 = dosya teklifi, 2 = arkadaşlık isteği
+  final int kind;
+  final int friendId;
+  final String title;
+  final String body;
+
+  const NotifyItem({
+    required this.kind,
+    required this.friendId,
+    required this.title,
+    required this.body,
+  });
+
+  @override
+  int get hashCode =>
+      kind.hashCode ^ friendId.hashCode ^ title.hashCode ^ body.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is NotifyItem &&
+          runtimeType == other.runtimeType &&
+          kind == other.kind &&
+          friendId == other.friendId &&
+          title == other.title &&
+          body == other.body;
 }
 
 class ToxIdInfo {

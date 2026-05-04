@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../bridge_generated.dart';
+import '../main.dart' show toxPollTick;
 import 'add_friend_screen.dart';
 import 'chat_screen.dart';
 
@@ -18,20 +19,19 @@ class _HomeScreenState extends State<HomeScreen> {
   String _myToxId = '';
   List<Friend> _friends = [];
   int _connection = 0;
-  Timer? _pollTimer;
+  Timer? _statusTimer;
 
   @override
   void initState() {
     super.initState();
     _refresh();
-    // Her saniye Tox olaylarını yokla; bir şey değişmişse UI'ı yenile.
-    _pollTimer = Timer.periodic(const Duration(seconds: 1), (_) async {
+    // Global poller'ın her olay tick'inde arkadaş listesini yenile.
+    toxPollTick.addListener(_refresh);
+    // Bağlantı durumu olay üretmiyor; ayrı düşük frekans timer'ı.
+    _statusTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
       try {
-        final n = await btox.pollToxEvents();
         final conn = await btox.getConnectionStatus();
-        if (n > 0 || conn != _connection) {
-          _refresh(connection: conn);
-        } else if (mounted) {
+        if (mounted && conn != _connection) {
           setState(() => _connection = conn);
         }
       } catch (_) {}
@@ -40,7 +40,8 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
-    _pollTimer?.cancel();
+    toxPollTick.removeListener(_refresh);
+    _statusTimer?.cancel();
     super.dispose();
   }
 

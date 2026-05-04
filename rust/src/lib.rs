@@ -45,6 +45,11 @@ pub(crate) struct BtoxCore {
     pub(crate) files: FileTransferManager,
     pub(crate) tox: Option<crate::toxcore::ToxCore>,
     pub(crate) profile_dir: Option<std::path::PathBuf>,
+    /// Kullanıcının görebileceği indirme klasörü. Ayarlanmazsa profile_dir/downloads kullanılır.
+    pub(crate) downloads_dir: Option<std::path::PathBuf>,
+    /// Arka plan bildirimi için biriken olaylar; Dart `drain_notifications()`
+    /// ile boşaltır ve `flutter_local_notifications` aracılığıyla gösterir.
+    pub(crate) pending_notifications: Vec<crate::api::NotifyItem>,
 }
 
 impl BtoxCore {
@@ -58,6 +63,8 @@ impl BtoxCore {
             files: FileTransferManager::new(),
             tox: None,
             profile_dir: None,
+            downloads_dir: None,
+            pending_notifications: Vec::new(),
         }
     }
 }
