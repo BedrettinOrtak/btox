@@ -1,5 +1,6 @@
 package org.btox.btox
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -12,6 +13,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 
 /**
@@ -63,6 +65,38 @@ class BtoxForegroundService : Service() {
         wakeLock = null
         wifiLock = null
         super.onDestroy()
+    }
+
+    /**
+     * Uygulama görevden kaldırıldığında (sürme ile kapatılınca) servisi
+     * VE uygulamayı birkaç saniye içinde AlarmManager ile yeniden başlatır.
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val triggerAt = SystemClock.elapsedRealtime() + 3_000L
+
+        // 1) Servisi yeniden başlat
+        try {
+            val serviceIntent = Intent(applicationContext, BtoxForegroundService::class.java)
+            val servicePi = PendingIntent.getService(
+                applicationContext, 2, serviceIntent,
+                PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            am.set(AlarmManager.ELAPSED_REALTIME, triggerAt, servicePi)
+        } catch (_: Throwable) {}
+
+        // 2) Uygulamayı (MainActivity) yeniden başlat
+        try {
+            val appIntent = Intent(applicationContext, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+            val appPi = PendingIntent.getActivity(
+                applicationContext, 3, appIntent,
+                PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            am.set(AlarmManager.ELAPSED_REALTIME, triggerAt + 500L, appPi)
+        } catch (_: Throwable) {}
     }
 
     private fun ensureChannel() {

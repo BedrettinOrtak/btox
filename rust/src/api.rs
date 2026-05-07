@@ -53,7 +53,9 @@ pub fn init_core(data_dir: String) -> Result<String> {
         PathBuf::from(data_dir)
     };
     let _ = std::fs::create_dir_all(&dir);
-    c.profile_dir = Some(dir);
+    c.profile_dir = Some(dir.clone());
+    // Mesaj geçmişini diskten yükle (NDJSON).
+    c.messages.set_data_dir(&dir);
     Ok("BTOX core ready".to_string())
 }
 
@@ -92,7 +94,6 @@ pub fn create_or_load_identity(profile_name: String) -> Result<ToxIdInfo> {
     // İlk kurulumda adı boş bırak — UI ilk girişte kullanıcıdan ister.
     // Mevcut profilde savedata içindeki kayıtlı adı bozma.
     if is_new_profile {
-        let _ = tox.set_status_message("BTOX mobile");
         let _ = tox.save();
     }
 
@@ -111,6 +112,11 @@ pub fn create_or_load_identity(profile_name: String) -> Result<ToxIdInfo> {
 
     if let Ok(legacy) = ToxIdentity::create_or_load(&safe_name) {
         c.identity = Some(legacy);
+    }
+    // Mevcut avatar.png varsa yolu hatırla — bağlanan arkadaşlara otomatik yayınlanır.
+    let avatar_file = dir.join("avatar.png");
+    if avatar_file.exists() {
+        c.self_avatar_path = Some(avatar_file);
     }
     c.tox = Some(tox);
     Ok(info)
@@ -163,6 +169,84 @@ pub fn set_self_name(name: String) -> Result<()> {
 }
 
 // ============================================================================
+//  Kullanıcı durumu (Online / Away / Busy) ve durum mesajı
+// ============================================================================
+
+/// 0 = Online (NONE), 1 = Away, 2 = Busy
+pub fn get_self_user_status() -> Result<i32> {
+    let c = core().lock().unwrap();
+    Ok(c.tox.as_ref().map(|t| t.self_user_status()).unwrap_or(0))
+}
+
+pub fn set_self_user_status(status: i32) -> Result<()> {
+    let c = core().lock().unwrap();
+    if let Some(tox) = &c.tox {
+        tox.set_user_status(status).map_err(anyhow::Error::msg)?;
+        let _ = tox.save();
+    }
+    Ok(())
+}
+
+pub fn get_self_status_message() -> Result<String> {
+    let c = core().lock().unwrap();
+    Ok(c.tox.as_ref().map(|t| t.self_status_message()).unwrap_or_default())
+}
+
+pub fn set_self_status_message(message: String) -> Result<()> {
+    let c = core().lock().unwrap();
+    if let Some(tox) = &c.tox {
+        tox.set_status_message(&message).map_err(anyhow::Error::msg)?;
+        let _ = tox.save();
+    }
+    Ok(())
+}
+
+// ============================================================================
+//  Avatar
+// ============================================================================
+
+/// Kendi avatarımızın (PNG) diskteki yolunu döndürür. Boş ise henüz ayarlanmamıştır.
+pub fn get_self_avatar_path() -> Result<String> {
+    let c = core().lock().unwrap();
+    Ok(c.self_avatar_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default())
+}
+
+/// Kullanıcının seçtiği bir görseli (PNG) avatar olarak ayarla. `<profile_dir>/avatar.png`
+/// konumuna kopyalanır ve tüm bağlı arkadaşlara yayınlanır. `source_path` boş ise
+/// avatar kaldırılır (0-byte teklif yayınlanır).
+pub fn set_self_avatar(source_path: String) -> Result<()> {
+    let mut c = core().lock().unwrap();
+    let profile_dir = c
+        .profile_dir
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("Profil dizini ayarlanmadı"))?;
+    let target = profile_dir.join("avatar.png");
+
+    if source_path.trim().is_empty() {
+        // Avatarı kaldır
+        let _ = std::fs::remove_file(&target);
+        c.self_avatar_path = None;
+        if let Some(tox) = &c.tox {
+            tox.broadcast_avatar(None);
+        }
+        return Ok(());
+    }
+
+    let src = PathBuf::from(&source_path);
+    std::fs::copy(&src, &target)
+        .map_err(|e| anyhow::anyhow!("Avatar kopyalanamadı: {e}"))?;
+    c.self_avatar_path = Some(target.clone());
+
+    if let Some(tox) = &c.tox {
+        tox.broadcast_avatar(Some(&target));
+    }
+    Ok(())
+}
+
+// ============================================================================
 //  Arkadaşlar
 // ============================================================================
 
@@ -172,6 +256,12 @@ pub struct Friend {
     pub tox_id: String,
     pub name: String,
     pub status: String,
+    /// 0=NONE/online, 1=AWAY, 2=BUSY (qTox uyumlu user-status)
+    pub user_status: i32,
+    /// Arkadaşın ayarladığı durum mesajı (UTF-8). Boş olabilir.
+    pub status_message: String,
+    /// Arkadaşın avatarının diskteki yolu. Boş ise avatar yok / henüz alınmadı.
+    pub avatar_path: String,
 }
 
 pub fn send_friend_request(tox_id: String, message: String) -> Result<u32> {
@@ -194,10 +284,6 @@ pub fn list_friends() -> Result<Vec<Friend>> {
         for id in ids {
             let pk = tox.friend_public_key_hex(id).unwrap_or_default();
             let connected = tox.friend_connected(id);
-            // Adı şu sırayla aramaya çalış:
-            // 1) son oturumda gelen FriendName olayından doldurulmuş cache
-            // 2) toxcore savedata'sındaki kalıcı isim (yeniden başlatma sonrası)
-            // Hiçbiri yoksa boş string döner; UI fallback ile (ör. "?") gösterir.
             let cached_name = c
                 .friends
                 .get(id)
@@ -210,11 +296,32 @@ pub fn list_friends() -> Result<Vec<Friend>> {
             } else {
                 cached_name
             };
+            // user_status / status_message anlık olarak toxcore'dan okunur.
+            let user_status = if connected { tox.friend_user_status(id) } else { 0 };
+            let status_message = tox.friend_status_message(id);
+            // Avatar yolu cache'ten gelir (callback `<profile_dir>/avatars/<pk>.png` yazar).
+            let avatar_path = c
+                .friends
+                .get(id)
+                .map(|f| f.avatar_path.clone())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    // Yoksa diskte var mı? (yeniden başlatma sonrası)
+                    c.profile_dir
+                        .as_ref()
+                        .map(|d| d.join("avatars").join(format!("{}.png", pk)))
+                        .filter(|p| p.exists())
+                        .map(|p| p.to_string_lossy().into_owned())
+                })
+                .unwrap_or_default();
             out.push(Friend {
                 id,
                 tox_id: pk,
                 name,
                 status: if connected { "online".into() } else { "offline".into() },
+                user_status,
+                status_message,
+                avatar_path,
             });
         }
         return Ok(out);
@@ -396,6 +503,28 @@ fn drain_tox_events(c: &mut crate::BtoxCore) -> u32 {
                     friend_id,
                     if connected { "online" } else { "offline" }.into(),
                 );
+                // Arkadaş bağlandığında avatarımızı ona ilet (qTox sözleşmesi):
+                // - Avatarımız varsa PNG dosyası gönderilir.
+                // - Avatarımız yoksa 0-byte teklif gönderilir, böylece karşı taraf
+                //   eski cache'i temizleyebilir.
+                if connected {
+                    let avatar = c.self_avatar_path.clone();
+                    if let Some(tox) = &c.tox {
+                        let _ = tox.send_avatar(friend_id, avatar.as_deref());
+                    }
+                }
+                ui_n += 1;
+            }
+            ToxEvent::FriendStatus { friend_id, status } => {
+                c.friends.set_user_status(friend_id, status);
+                ui_n += 1;
+            }
+            ToxEvent::FriendStatusMessage { friend_id, message } => {
+                c.friends.set_status_message(friend_id, message);
+                ui_n += 1;
+            }
+            ToxEvent::FriendAvatar { friend_id, path } => {
+                c.friends.set_avatar_path(friend_id, path);
                 ui_n += 1;
             }
             ToxEvent::FriendMessage { friend_id, message } => {

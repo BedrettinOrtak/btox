@@ -133,6 +133,14 @@ impl FileTransferManager {
             target = downloads_dir.join(format!("{counter}_{safe}"));
             counter += 1;
         }
+        // UI'a/Dart'a diskteki GERÇEK dosya adını döndür (çakışma varsa "1_foo.bin").
+        // Aksi halde Dart, dosyayı orijinal adla arar ve bulamaz → MediaStore'a
+        // publish başarısız olur.
+        let on_disk_name = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&safe)
+            .to_string();
 
         let f = OpenOptions::new()
             .write(true)
@@ -150,7 +158,7 @@ impl FileTransferManager {
         let info = FileTransferInfo {
             transfer_id: id,
             friend_id,
-            file_name: safe.clone(),
+            file_name: on_disk_name.clone(),
             total_size: file_size,
             bytes_transferred: 0,
             chunk_size: 0,

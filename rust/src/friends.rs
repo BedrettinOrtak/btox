@@ -60,6 +60,9 @@ impl FriendManager {
                 tox_id: req.tox_id,
                 name: format!("Friend #{}", id),
                 status: "offline".into(),
+                user_status: 0,
+                status_message: String::new(),
+                avatar_path: String::new(),
             },
         );
         Ok(id)
@@ -87,6 +90,9 @@ impl FriendManager {
                 tox_id,
                 name,
                 status,
+                user_status: 0,
+                status_message: String::new(),
+                avatar_path: String::new(),
             });
     }
 
@@ -99,6 +105,24 @@ impl FriendManager {
     pub fn set_status(&mut self, id: u32, status: String) {
         if let Some(f) = self.friends.get_mut(&id) {
             f.status = status;
+        }
+    }
+
+    pub fn set_user_status(&mut self, id: u32, user_status: i32) {
+        if let Some(f) = self.friends.get_mut(&id) {
+            f.user_status = user_status;
+        }
+    }
+
+    pub fn set_status_message(&mut self, id: u32, msg: String) {
+        if let Some(f) = self.friends.get_mut(&id) {
+            f.status_message = msg;
+        }
+    }
+
+    pub fn set_avatar_path(&mut self, id: u32, path: String) {
+        if let Some(f) = self.friends.get_mut(&id) {
+            f.avatar_path = path;
         }
     }
 

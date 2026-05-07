@@ -1,7 +1,7 @@
 # Copy built libsodium + libtoxcore artifacts into rust/vendor/android/<abi>/
 param(
     [string]$BuildRoot = 'B:\btox-build',
-    [string]$RustVendor = 'C:\Users\bedre\OneDrive\Masaüstü\btox\rust\vendor\android'
+    [string]$RustVendor = (Join-Path (Split-Path $PSScriptRoot -Parent) 'rust\vendor\android')
 )
 $ErrorActionPreference = 'Stop'
 

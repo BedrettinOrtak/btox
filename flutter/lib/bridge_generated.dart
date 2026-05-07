@@ -17,11 +17,19 @@ class Friend {
   final String toxId;
   final String name;
   final String status;
+  /// 0 = NONE/Online, 1 = Away, 2 = Busy
+  final int userStatus;
+  final String statusMessage;
+  /// Diskteki avatar PNG yolu. Boş ise avatar yok.
+  final String avatarPath;
   const Friend({
     required this.id,
     required this.toxId,
     required this.name,
     required this.status,
+    this.userStatus = 0,
+    this.statusMessage = '',
+    this.avatarPath = '',
   });
 
   factory Friend._from(rust.Friend r) => Friend(
@@ -29,6 +37,9 @@ class Friend {
         toxId: r.toxId,
         name: r.name,
         status: r.status,
+        userStatus: r.userStatus,
+        statusMessage: r.statusMessage,
+        avatarPath: r.avatarPath,
       );
 }
 
@@ -166,6 +177,40 @@ class _BtoxApi {
   Future<void> setSelfName({required String name}) async {
     await _ensure();
     return rust.setSelfName(name: name);
+  }
+
+  /// Kendi user-status'umuz: 0 = Online (NONE), 1 = Away, 2 = Busy.
+  Future<int> getSelfUserStatus() async {
+    await _ensure();
+    return rust.getSelfUserStatus();
+  }
+
+  Future<void> setSelfUserStatus({required int status}) async {
+    await _ensure();
+    return rust.setSelfUserStatus(status: status);
+  }
+
+  Future<String> getSelfStatusMessage() async {
+    await _ensure();
+    return rust.getSelfStatusMessage();
+  }
+
+  Future<void> setSelfStatusMessage({required String message}) async {
+    await _ensure();
+    return rust.setSelfStatusMessage(message: message);
+  }
+
+  /// Diskteki avatar PNG yolu. Boş ise avatar yok.
+  Future<String> getSelfAvatarPath() async {
+    await _ensure();
+    return rust.getSelfAvatarPath();
+  }
+
+  /// Kullanıcının seçtiği bir görseli (PNG) avatar olarak ayarla. Boş string
+  /// gönderilirse mevcut avatar kaldırılır.
+  Future<void> setSelfAvatar({required String sourcePath}) async {
+    await _ensure();
+    return rust.setSelfAvatar(sourcePath: sourcePath);
   }
 
   Future<int> startPttSession({required int friendId}) async {

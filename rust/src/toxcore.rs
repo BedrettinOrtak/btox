@@ -77,6 +77,19 @@ pub enum ToxEvent {
         friend_id: u32,
         name: String,
     },
+    FriendStatus {
+        friend_id: u32,
+        /// 0=NONE/online, 1=AWAY, 2=BUSY
+        status: i32,
+    },
+    FriendStatusMessage {
+        friend_id: u32,
+        message: String,
+    },
+    FriendAvatar {
+        friend_id: u32,
+        path: String,
+    },
     FriendMessage {
         friend_id: u32,
         message: String,
@@ -117,6 +130,23 @@ struct SharedState {
     outgoing_files: HashMap<(u32, u32), OutgoingTransfer>,
     /// Gelen dosya transferleri: aynı şekilde callback içinden yazılır.
     incoming_files: HashMap<(u32, u32), IncomingTransfer>,
+    /// Giden avatar transferleri (TOX_FILE_KIND::AVATAR). Diskten okunup gönderilir.
+    outgoing_avatars: HashMap<(u32, u32), OutgoingTransfer>,
+    /// Gelen avatar transferleri. Tamamlandığında hedef yola taşınır ve
+    /// `FriendAvatar` olayı yayınlanır.
+    incoming_avatars: HashMap<(u32, u32), IncomingAvatar>,
+    /// Avatar dosyalarının saklanacağı dizin (`<profile_dir>/avatars`).
+    avatars_dir: Option<PathBuf>,
+}
+
+struct IncomingAvatar {
+    file: File,
+    total_size: u64,
+    bytes_received: u64,
+    /// Hedef diskteki nihai yol (örn. <profile_dir>/avatars/<pk_hex>.png).
+    target_path: PathBuf,
+    /// Arkadaşın public-key hex'i (avatar dosya adı için).
+    friend_pk_hex: String,
 }
 
 struct OutgoingTransfer {
@@ -197,7 +227,14 @@ impl ToxCore {
                 pending_accept: VecDeque::new(),
                 outgoing_files: HashMap::new(),
                 incoming_files: HashMap::new(),
+                outgoing_avatars: HashMap::new(),
+                incoming_avatars: HashMap::new(),
+                avatars_dir: profile_path.parent().map(|p| p.join("avatars")),
             }));
+            // Avatar dizinini önceden oluştur
+            if let Some(dir) = profile_path.parent().map(|p| p.join("avatars")) {
+                let _ = std::fs::create_dir_all(&dir);
+            }
 
             // Callback'leri kur
             install_callbacks(tox, &state);
@@ -303,6 +340,125 @@ impl ToxCore {
                 Ok(())
             } else {
                 Err(format!("set_status: {:?}", e))
+            }
+        }
+    }
+
+    /// Toxcore'da kayıtlı kendi durum mesajımız (UTF-8). Boş olabilir.
+    pub fn self_status_message(&self) -> String {
+        unsafe {
+            let h = self.handle.lock().unwrap();
+            let len = tox_self_get_status_message_size(h.0);
+            if len == 0 {
+                return String::new();
+            }
+            let mut buf = vec![0u8; len];
+            tox_self_get_status_message(h.0, buf.as_mut_ptr());
+            String::from_utf8_lossy(&buf).to_string()
+        }
+    }
+
+    /// Kendi user-status'umuzu ayarla (0=NONE/online, 1=AWAY, 2=BUSY). qTox'taki
+    /// "Müsait / Uzakta / Meşgul" seçeneklerine karşılık gelir; arkadaşlar otomatik
+    /// olarak `tox_callback_friend_status` üzerinden güncellemeyi alır.
+    pub fn set_user_status(&self, status: i32) -> Result<(), String> {
+        let s = match status {
+            1 => TOX_USER_STATUS::AWAY,
+            2 => TOX_USER_STATUS::BUSY,
+            _ => TOX_USER_STATUS::NONE,
+        };
+        unsafe {
+            let h = self.handle.lock().unwrap();
+            tox_self_set_status(h.0, s);
+        }
+        Ok(())
+    }
+
+    pub fn self_user_status(&self) -> i32 {
+        unsafe {
+            let h = self.handle.lock().unwrap();
+            tox_self_get_status(h.0)
+        }
+    }
+
+    /// Bir arkadaşın user-status'u (NONE/AWAY/BUSY).
+    pub fn friend_user_status(&self, friend_id: u32) -> i32 {
+        unsafe {
+            let h = self.handle.lock().unwrap();
+            let mut err: std::os::raw::c_int = 0;
+            tox_friend_get_status(h.0, friend_id, &mut err)
+        }
+    }
+
+    /// Bir arkadaşın durum mesajı (UTF-8). Boş olabilir.
+    pub fn friend_status_message(&self, friend_id: u32) -> String {
+        unsafe {
+            let h = self.handle.lock().unwrap();
+            let mut err: std::os::raw::c_int = 0;
+            let len = tox_friend_get_status_message_size(h.0, friend_id, &mut err);
+            if len == 0 {
+                return String::new();
+            }
+            let mut buf = vec![0u8; len];
+            let mut err2: std::os::raw::c_int = 0;
+            if tox_friend_get_status_message(h.0, friend_id, buf.as_mut_ptr(), &mut err2) {
+                String::from_utf8_lossy(&buf).to_string()
+            } else {
+                String::new()
+            }
+        }
+    }
+
+    /// Bir arkadaşa kendi avatarımızı (PNG) `TOX_FILE_KIND::AVATAR` ile gönder.
+    /// `avatar_path` boş ise "avatar yok" anlamında 0-baytlık bir teklif gönderilir
+    /// (qTox sözleşmesi). Genellikle arkadaş bağlandığında çağrılır.
+    pub fn send_avatar(&self, friend_id: u32, avatar_path: Option<&std::path::Path>) -> Result<(), String> {
+        unsafe {
+            let h = self.handle.lock().unwrap();
+            // Avatar yok → 0-byte teklif
+            let (file_size, file): (u64, Option<File>) = match avatar_path {
+                Some(p) if p.exists() => {
+                    let meta = std::fs::metadata(p).map_err(|e| format!("avatar meta: {e}"))?;
+                    let f = File::open(p).map_err(|e| format!("avatar open: {e}"))?;
+                    (meta.len(), Some(f))
+                }
+                _ => (0, None),
+            };
+            // Avatar dosya adı önemli değil — qTox boş ya da "avatar.png" kullanır.
+            let name = b"avatar.png";
+            let mut e = TOX_ERR_FILE_SEND::OK;
+            let file_number = tox_file_send(
+                h.0,
+                friend_id,
+                TOX_FILE_KIND::AVATAR as u32,
+                file_size,
+                std::ptr::null(), // toxcore SHA256 hesaplar
+                name.as_ptr(),
+                name.len(),
+                &mut e,
+            );
+            if e != TOX_ERR_FILE_SEND::OK {
+                return Err(format!("avatar file_send: {:?}", e));
+            }
+            drop(h);
+            if let Some(f) = file {
+                if let Ok(mut s) = self.state.lock() {
+                    s.outgoing_avatars.insert(
+                        (friend_id, file_number),
+                        OutgoingTransfer { file: f, total_size: file_size, bytes_sent: 0 },
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Tüm bağlı arkadaşlara avatarı yeniden yayınla (kullanıcı avatarını değiştirdiğinde).
+    pub fn broadcast_avatar(&self, avatar_path: Option<&std::path::Path>) {
+        let ids = self.friend_list();
+        for id in ids {
+            if self.friend_connected(id) {
+                let _ = self.send_avatar(id, avatar_path);
             }
         }
     }
@@ -797,19 +953,60 @@ unsafe extern "C" fn cb_friend_name(
     }
 }
 
+unsafe extern "C" fn cb_friend_status(
+    _tox: *mut Tox,
+    friend_number: u32,
+    status: std::os::raw::c_int,
+    user_data: *mut c_void,
+) {
+    if let Some(state) = user_data_state(user_data) {
+        if let Ok(mut s) = state.lock() {
+            s.push(ToxEvent::FriendStatus {
+                friend_id: friend_number,
+                status: status as i32,
+            });
+        }
+    }
+}
+
+unsafe extern "C" fn cb_friend_status_message(
+    _tox: *mut Tox,
+    friend_number: u32,
+    message: *const u8,
+    length: usize,
+    user_data: *mut c_void,
+) {
+    let m = if !message.is_null() && length > 0 {
+        let slice = std::slice::from_raw_parts(message, length);
+        String::from_utf8_lossy(slice).into_owned()
+    } else {
+        String::new()
+    };
+    if let Some(state) = user_data_state(user_data) {
+        if let Ok(mut s) = state.lock() {
+            s.push(ToxEvent::FriendStatusMessage {
+                friend_id: friend_number,
+                message: m,
+            });
+        }
+    }
+}
+
 unsafe fn install_callbacks(tox: *mut Tox, _state: &Arc<Mutex<SharedState>>) {
     tox_callback_self_connection_status(tox, Some(cb_self_connection_status));
     tox_callback_friend_request(tox, Some(cb_friend_request));
     tox_callback_friend_message(tox, Some(cb_friend_message));
     tox_callback_friend_connection_status(tox, Some(cb_friend_connection_status));
     tox_callback_friend_name(tox, Some(cb_friend_name));
+    tox_callback_friend_status(tox, Some(cb_friend_status));
+    tox_callback_friend_status_message(tox, Some(cb_friend_status_message));
     tox_callback_file_recv(tox, Some(cb_file_recv));
     tox_callback_file_recv_chunk(tox, Some(cb_file_recv_chunk));
     tox_callback_file_chunk_request(tox, Some(cb_file_chunk_request));
 }
 
 unsafe extern "C" fn cb_file_recv(
-    _tox: *mut Tox,
+    tox: *mut Tox,
     friend_number: u32,
     file_number: u32,
     kind: u32,
@@ -818,6 +1015,65 @@ unsafe extern "C" fn cb_file_recv(
     filename_length: usize,
     user_data: *mut c_void,
 ) {
+    // Avatar (TOX_FILE_KIND::AVATAR == 1) → otomatik kabul, dosya teklifi olarak gösterme.
+    if kind == TOX_FILE_KIND::AVATAR as u32 {
+        // Arkadaşın public-key'ini al — avatar dosya adı için kullanılacak.
+        let mut pk = [0u8; TOX_PUBLIC_KEY_SIZE];
+        let mut perr: std::os::raw::c_int = 0;
+        let pk_ok = tox_friend_get_public_key(tox, friend_number, pk.as_mut_ptr(), &mut perr);
+        let pk_hex = if pk_ok { hex::encode_upper(pk) } else { format!("friend_{friend_number}") };
+
+        if let Some(state) = user_data_state(user_data) {
+            if let Ok(mut s) = state.lock() {
+                let dir = s
+                    .avatars_dir
+                    .clone()
+                    .unwrap_or_else(|| std::env::temp_dir().join("btox-avatars"));
+                let _ = std::fs::create_dir_all(&dir);
+                let target = dir.join(format!("{pk_hex}.png"));
+
+                if file_size == 0 {
+                    // qTox sözleşmesi: 0-byte = avatar yok / kaldırıldı
+                    let _ = std::fs::remove_file(&target);
+                    s.push(ToxEvent::FriendAvatar {
+                        friend_id: friend_number,
+                        path: String::new(),
+                    });
+                    // Yine de kontrol mesajı gönder
+                    let mut e: std::os::raw::c_int = 0;
+                    let _ = tox_file_control(tox, friend_number, file_number, TOX_FILE_CONTROL::CANCEL, &mut e);
+                    return;
+                }
+
+                // Geçici hedef dosyaya yaz; tamamlanınca olayı yayınlayacağız.
+                let tmp = dir.join(format!("{pk_hex}.png.part"));
+                if let Ok(f) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&tmp)
+                {
+                    s.incoming_avatars.insert(
+                        (friend_number, file_number),
+                        IncomingAvatar {
+                            file: f,
+                            total_size: file_size,
+                            bytes_received: 0,
+                            target_path: target,
+                            friend_pk_hex: pk_hex,
+                        },
+                    );
+                    // RESUME → toxcore chunk'ları gönderecek
+                    let mut e: std::os::raw::c_int = 0;
+                    let _ = tox_file_control(tox, friend_number, file_number, TOX_FILE_CONTROL::RESUME, &mut e);
+                }
+            }
+        }
+        let _ = filename;
+        let _ = filename_length;
+        return;
+    }
+
     let name = if !filename.is_null() && filename_length > 0 {
         let slice = std::slice::from_raw_parts(filename, filename_length);
         String::from_utf8_lossy(slice).into_owned()
@@ -849,6 +1105,47 @@ unsafe extern "C" fn cb_file_recv_chunk(
     if let Some(state) = user_data_state(user_data) {
         if let Ok(mut s) = state.lock() {
             let key = (friend_number, file_number);
+            // Avatar chunk mı?
+            if s.incoming_avatars.contains_key(&key) {
+                if length == 0 {
+                    // EOF — geçici dosyayı taşı, olay yayınla
+                    if let Some(mut t) = s.incoming_avatars.remove(&key) {
+                        let _ = t.file.flush();
+                        drop(t.file);
+                        let tmp = t.target_path.with_extension("png.part");
+                        let _ = std::fs::rename(&tmp, &t.target_path);
+                        s.push(ToxEvent::FriendAvatar {
+                            friend_id: friend_number,
+                            path: t.target_path.to_string_lossy().into_owned(),
+                        });
+                        let _ = t.friend_pk_hex; // suppress unused
+                    }
+                    return;
+                }
+                if let Some(t) = s.incoming_avatars.get_mut(&key) {
+                    if !data.is_null() {
+                        let slice = std::slice::from_raw_parts(data, length);
+                        if t.file.seek(SeekFrom::Start(position)).is_ok() {
+                            let _ = t.file.write_all(slice);
+                            t.bytes_received = t.bytes_received.saturating_add(length as u64);
+                        }
+                    }
+                    // Tamamlandıysa hemen finalize et (toxcore EOF göndermeyebilir — qTox 0-byte EOF gönderir)
+                    if t.bytes_received >= t.total_size {
+                        if let Some(mut tt) = s.incoming_avatars.remove(&key) {
+                            let _ = tt.file.flush();
+                            drop(tt.file);
+                            let tmp = tt.target_path.with_extension("png.part");
+                            let _ = std::fs::rename(&tmp, &tt.target_path);
+                            s.push(ToxEvent::FriendAvatar {
+                                friend_id: friend_number,
+                                path: tt.target_path.to_string_lossy().into_owned(),
+                            });
+                        }
+                    }
+                }
+                return;
+            }
             // Boş chunk → EOF: dosyayı kapat ve UI'ya bildir.
             if length == 0 {
                 if let Some(mut t) = s.incoming_files.remove(&key) {
@@ -902,6 +1199,29 @@ unsafe extern "C" fn cb_file_chunk_request(
     if let Some(state) = user_data_state(user_data) {
         if let Ok(mut s) = state.lock() {
             let key = (friend_number, file_number);
+            // Avatar gönderim mi?
+            if s.outgoing_avatars.contains_key(&key) {
+                if length == 0 {
+                    s.outgoing_avatars.remove(&key);
+                    return;
+                }
+                if let Some(t) = s.outgoing_avatars.get_mut(&key) {
+                    let mut buf = vec![0u8; length];
+                    let n = if t.file.seek(SeekFrom::Start(position)).is_ok() {
+                        t.file.read(&mut buf).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    buf.truncate(n);
+                    let mut e = TOX_ERR_FILE_SEND_CHUNK::OK;
+                    let _ = tox_file_send_chunk(
+                        tox, friend_number, file_number, position,
+                        buf.as_ptr(), buf.len(), &mut e,
+                    );
+                    t.bytes_sent = t.bytes_sent.saturating_add(n as u64);
+                }
+                return;
+            }
             // length=0 → EOF: gönderim tamam, dosyayı kapat ve UI'ya bildir.
             if length == 0 {
                 s.outgoing_files.remove(&key);

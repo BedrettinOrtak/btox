@@ -45,6 +45,29 @@ Future<String> getSelfName() => RustLib.instance.api.crateApiGetSelfName();
 Future<void> setSelfName({required String name}) =>
     RustLib.instance.api.crateApiSetSelfName(name: name);
 
+/// 0 = Online (NONE), 1 = Away, 2 = Busy
+Future<int> getSelfUserStatus() =>
+    RustLib.instance.api.crateApiGetSelfUserStatus();
+
+Future<void> setSelfUserStatus({required int status}) =>
+    RustLib.instance.api.crateApiSetSelfUserStatus(status: status);
+
+Future<String> getSelfStatusMessage() =>
+    RustLib.instance.api.crateApiGetSelfStatusMessage();
+
+Future<void> setSelfStatusMessage({required String message}) =>
+    RustLib.instance.api.crateApiSetSelfStatusMessage(message: message);
+
+/// Kendi avatarımızın (PNG) diskteki yolunu döndürür. Boş ise henüz ayarlanmamıştır.
+Future<String> getSelfAvatarPath() =>
+    RustLib.instance.api.crateApiGetSelfAvatarPath();
+
+/// Kullanıcının seçtiği bir görseli (PNG) avatar olarak ayarla. `<profile_dir>/avatar.png`
+/// konumuna kopyalanır ve tüm bağlı arkadaşlara yayınlanır. `source_path` boş ise
+/// avatar kaldırılır (0-byte teklif yayınlanır).
+Future<void> setSelfAvatar({required String sourcePath}) =>
+    RustLib.instance.api.crateApiSetSelfAvatar(sourcePath: sourcePath);
+
 Future<int> sendFriendRequest(
         {required String toxId, required String message}) =>
     RustLib.instance.api
@@ -181,16 +204,34 @@ class Friend {
   final String name;
   final String status;
 
+  /// 0=NONE/online, 1=AWAY, 2=BUSY (qTox uyumlu user-status)
+  final int userStatus;
+
+  /// Arkadaşın ayarladığı durum mesajı (UTF-8). Boş olabilir.
+  final String statusMessage;
+
+  /// Arkadaşın avatarının diskteki yolu. Boş ise avatar yok / henüz alınmadı.
+  final String avatarPath;
+
   const Friend({
     required this.id,
     required this.toxId,
     required this.name,
     required this.status,
+    required this.userStatus,
+    required this.statusMessage,
+    required this.avatarPath,
   });
 
   @override
   int get hashCode =>
-      id.hashCode ^ toxId.hashCode ^ name.hashCode ^ status.hashCode;
+      id.hashCode ^
+      toxId.hashCode ^
+      name.hashCode ^
+      status.hashCode ^
+      userStatus.hashCode ^
+      statusMessage.hashCode ^
+      avatarPath.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -200,7 +241,10 @@ class Friend {
           id == other.id &&
           toxId == other.toxId &&
           name == other.name &&
-          status == other.status;
+          status == other.status &&
+          userStatus == other.userStatus &&
+          statusMessage == other.statusMessage &&
+          avatarPath == other.avatarPath;
 }
 
 /// Arka plan bildirim kaydı; Dart `drain_notifications()` ile çeker.

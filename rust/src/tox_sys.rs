@@ -183,6 +183,10 @@ pub type tox_friend_connection_status_cb =
     unsafe extern "C" fn(*mut Tox, u32, c_int, *mut c_void);
 pub type tox_friend_name_cb =
     unsafe extern "C" fn(*mut Tox, u32, *const u8, usize, *mut c_void);
+pub type tox_friend_status_cb =
+    unsafe extern "C" fn(*mut Tox, u32, c_int, *mut c_void);
+pub type tox_friend_status_message_cb =
+    unsafe extern "C" fn(*mut Tox, u32, *const u8, usize, *mut c_void);
 pub type tox_file_recv_cb = unsafe extern "C" fn(
     *mut Tox,
     u32,
@@ -248,6 +252,10 @@ extern "C" {
         length: usize,
         error: *mut TOX_ERR_SET_INFO,
     ) -> bool;
+    pub fn tox_self_get_status_message_size(tox: *const Tox) -> usize;
+    pub fn tox_self_get_status_message(tox: *const Tox, message: *mut u8);
+    pub fn tox_self_set_status(tox: *mut Tox, status: TOX_USER_STATUS);
+    pub fn tox_self_get_status(tox: *const Tox) -> c_int;
 
     pub fn tox_iterate(tox: *mut Tox, user_data: *mut c_void);
     pub fn tox_iteration_interval(tox: *const Tox) -> u32;
@@ -311,6 +319,22 @@ extern "C" {
         name: *mut u8,
         error: *mut c_int,
     ) -> bool;
+    pub fn tox_friend_get_status(
+        tox: *const Tox,
+        friend_number: u32,
+        error: *mut c_int,
+    ) -> c_int;
+    pub fn tox_friend_get_status_message_size(
+        tox: *const Tox,
+        friend_number: u32,
+        error: *mut c_int,
+    ) -> usize;
+    pub fn tox_friend_get_status_message(
+        tox: *const Tox,
+        friend_number: u32,
+        message: *mut u8,
+        error: *mut c_int,
+    ) -> bool;
     pub fn tox_self_get_friend_list_size(tox: *const Tox) -> usize;
     pub fn tox_self_get_friend_list(tox: *const Tox, friend_list: *mut u32);
 
@@ -319,6 +343,8 @@ extern "C" {
     pub fn tox_callback_friend_message(tox: *mut Tox, cb: Option<tox_friend_message_cb>);
     pub fn tox_callback_friend_connection_status(tox: *mut Tox, cb: Option<tox_friend_connection_status_cb>);
     pub fn tox_callback_friend_name(tox: *mut Tox, cb: Option<tox_friend_name_cb>);
+    pub fn tox_callback_friend_status(tox: *mut Tox, cb: Option<tox_friend_status_cb>);
+    pub fn tox_callback_friend_status_message(tox: *mut Tox, cb: Option<tox_friend_status_message_cb>);
     pub fn tox_callback_file_recv(tox: *mut Tox, cb: Option<tox_file_recv_cb>);
     pub fn tox_callback_file_recv_chunk(tox: *mut Tox, cb: Option<tox_file_recv_chunk_cb>);
     pub fn tox_callback_file_chunk_request(tox: *mut Tox, cb: Option<tox_file_chunk_request_cb>);
